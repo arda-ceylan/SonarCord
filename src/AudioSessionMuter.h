@@ -7,12 +7,12 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
-#include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <functional>
@@ -20,7 +20,6 @@
 #include "Utils.h"
 
 #pragma comment(lib, "Ole32.lib")
-#pragma comment(lib, "Psapi.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -99,29 +98,34 @@ public:
 
     // Logging
     void AddLog(const std::string& message, bool isAction = false);
-    std::vector<LogEntry> GetLogs();
+    void GetLogsInto(std::vector<LogEntry>& out) const;
+    std::vector<LogEntry> GetLogs() const;
     uint64_t GetLogRevision() const;
     void ClearLogs();
 
     // Callback listeners
     void SetNotificationCallback(std::function<void(const std::wstring& devName, const std::wstring& procName, DWORD pid)> cb) {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
-        m_onMutedCallback = cb;
+        m_onMutedCallback = std::move(cb);
     }
 
     void SetDeviceChangedCallback(std::function<void()> cb) {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
-        m_onDeviceChangedCallback = cb;
+        m_onDeviceChangedCallback = std::move(cb);
     }
 
 private:
     friend class AudioSessionNotificationHandler;
 
+    static constexpr size_t kMaxLogs = 200;
+
+    static std::wstring GetProcessNameFromPid(DWORD pid);
     void ProcessSessionForDevice(const std::wstring& devName, IAudioSessionControl* pSessionControl);
     bool IsMatchingProcess(DWORD pid, const std::vector<std::wstring>& targets, std::wstring& outProcName);
     std::string GetCurrentTimestamp();
-    void AttachDeviceInternal(ManagedDevice& dev);
+    void AttachDeviceInternal(ManagedDevice& dev, const std::wstring& knownDeviceId = L"");
     void DetachDeviceInternal(ManagedDevice& dev);
+    void UnmuteTargetsForDeviceInternal(const std::wstring& devName, ManagedDevice& dev, const std::vector<std::wstring>& targets);
 
     bool m_isEnabled = false;
     bool m_comInitialized = false;
@@ -133,23 +137,30 @@ private:
     AudioEndpointNotificationHandler* m_pEndpointHandler = nullptr;
 
     mutable std::recursive_mutex m_mutex;
-    std::deque<LogEntry> m_logs;
+
+    // Contiguous ring buffer for logs (avoids MSVC std::deque 1-element-per-block heap fragmentation)
+    std::vector<LogEntry> m_logs;
+    size_t m_logHead = 0;
+    size_t m_logCount = 0;
     uint64_t m_logRevision = 0;
+
     std::function<void(const std::wstring&, const std::wstring&, DWORD)> m_onMutedCallback;
     std::function<void()> m_onDeviceChangedCallback;
 };
 
 class AudioSessionNotificationHandler : public IAudioSessionNotification {
     LONG m_refCount = 1;
-    AudioSessionMuter* m_pParent = nullptr;
+    std::atomic<AudioSessionMuter*> m_pParent{ nullptr };
     std::wstring m_deviceName;
 public:
-    AudioSessionNotificationHandler(AudioSessionMuter* parent, const std::wstring& deviceName) 
+    AudioSessionNotificationHandler(AudioSessionMuter* parent, const std::wstring& deviceName)
         : m_pParent(parent), m_deviceName(deviceName) {}
     ~AudioSessionNotificationHandler() = default;
 
     AudioSessionNotificationHandler(const AudioSessionNotificationHandler&) = delete;
     AudioSessionNotificationHandler& operator=(const AudioSessionNotificationHandler&) = delete;
+
+    void DetachParent() noexcept { m_pParent.store(nullptr, std::memory_order_release); }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_refCount); }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -172,13 +183,15 @@ public:
 
 class AudioEndpointNotificationHandler : public IMMNotificationClient {
     LONG m_refCount = 1;
-    AudioSessionMuter* m_pParent = nullptr;
+    std::atomic<AudioSessionMuter*> m_pParent{ nullptr };
 public:
-    AudioEndpointNotificationHandler(AudioSessionMuter* parent) : m_pParent(parent) {}
+    explicit AudioEndpointNotificationHandler(AudioSessionMuter* parent) : m_pParent(parent) {}
     ~AudioEndpointNotificationHandler() = default;
 
     AudioEndpointNotificationHandler(const AudioEndpointNotificationHandler&) = delete;
     AudioEndpointNotificationHandler& operator=(const AudioEndpointNotificationHandler&) = delete;
+
+    void DetachParent() noexcept { m_pParent.store(nullptr, std::memory_order_release); }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_refCount); }
     ULONG STDMETHODCALLTYPE Release() override {

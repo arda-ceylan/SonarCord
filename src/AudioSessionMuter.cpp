@@ -3,16 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "AudioSessionMuter.h"
-#include <chrono>
-#include <iomanip>
-#include <sstream>
 #include <algorithm>
+#include <cstdio>
 
-AudioSessionMuter::AudioSessionMuter() {
-}
+AudioSessionMuter::AudioSessionMuter() = default;
 
 AudioSessionMuter::~AudioSessionMuter() {
-    Shutdown();
+    Shutdown(false);
 }
 
 bool AudioSessionMuter::Initialize() {
@@ -38,7 +35,7 @@ bool AudioSessionMuter::Initialize() {
         return false;
     }
 
-    // Register audio endpoint listener (Detects SteelSeries Sonar / hotplugged devices when Windows boots)
+    // Register audio endpoint listener (detects hotplugged / virtual audio devices)
     if (!m_pEndpointHandler) {
         m_pEndpointHandler = new AudioEndpointNotificationHandler(this);
         m_pEnumerator->RegisterEndpointNotificationCallback(m_pEndpointHandler);
@@ -49,28 +46,66 @@ bool AudioSessionMuter::Initialize() {
 }
 
 void AudioSessionMuter::Shutdown(bool unmuteOnExit) {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    // Move COM objects out under lock, then unregister/release outside lock to prevent callback deadlocks
+    std::vector<std::pair<ComPtr<IAudioSessionManager2>, AudioSessionNotificationHandler*>> sessionHandlersToRelease;
+    ComPtr<IMMDeviceEnumerator> enumeratorToRelease;
+    AudioEndpointNotificationHandler* endpointHandlerToRelease = nullptr;
+    bool shouldUninitCom = false;
 
-    if (unmuteOnExit) {
-        UnmuteAllTargets();
-    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-    for (auto& [name, dev] : m_managedDevices) {
-        DetachDeviceInternal(dev);
-    }
-    m_managedDevices.clear();
+        if (unmuteOnExit) {
+            UnmuteAllTargets();
+        }
 
-    if (m_pEnumerator && m_pEndpointHandler) {
-        m_pEnumerator->UnregisterEndpointNotificationCallback(m_pEndpointHandler);
-        m_pEndpointHandler->Release();
-        m_pEndpointHandler = nullptr;
-    }
+        // Detach parent pointers first so in-flight WASAPI callbacks exit immediately
+        for (auto& [name, dev] : m_managedDevices) {
+            if (dev.pNotificationHandler) {
+                dev.pNotificationHandler->DetachParent();
+                sessionHandlersToRelease.emplace_back(std::move(dev.pSessionManager), dev.pNotificationHandler);
+                dev.pNotificationHandler = nullptr;
+            }
+            dev.pSessionManager.Reset();
+            dev.pDevice.Reset();
+            dev.isConnected = false;
+        }
+        m_managedDevices.clear();
 
-    m_pEnumerator.Reset();
+        if (m_pEndpointHandler) {
+            m_pEndpointHandler->DetachParent();
+            endpointHandlerToRelease = m_pEndpointHandler;
+            m_pEndpointHandler = nullptr;
+        }
 
-    if (m_comInitialized) {
-        CoUninitialize();
+        enumeratorToRelease = std::move(m_pEnumerator);
+        m_onMutedCallback = nullptr;
+        m_onDeviceChangedCallback = nullptr;
+
+        shouldUninitCom = m_comInitialized;
         m_comInitialized = false;
+    }
+
+    for (auto& [mgr, handler] : sessionHandlersToRelease) {
+        if (mgr && handler) {
+            mgr->UnregisterSessionNotification(handler);
+        }
+        if (handler) {
+            handler->Release();
+        }
+    }
+    sessionHandlersToRelease.clear();
+
+    if (enumeratorToRelease && endpointHandlerToRelease) {
+        enumeratorToRelease->UnregisterEndpointNotificationCallback(endpointHandlerToRelease);
+    }
+    if (endpointHandlerToRelease) {
+        endpointHandlerToRelease->Release();
+    }
+    enumeratorToRelease.Reset();
+
+    if (shouldUninitCom) {
+        CoUninitialize();
     }
 }
 
@@ -92,6 +127,19 @@ bool AudioSessionMuter::IsEnabled() const {
     return m_isEnabled;
 }
 
+std::wstring AudioSessionMuter::GetProcessNameFromPid(DWORD pid) {
+    if (pid == 0) return {};
+    Utils::ScopedHandle hProcess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!hProcess) return {};
+
+    WCHAR processPath[MAX_PATH];
+    DWORD size = MAX_PATH;
+    if (QueryFullProcessImageNameW(hProcess.Get(), 0, processPath, &size)) {
+        return Utils::ExtractFileName(std::wstring_view(processPath, size));
+    }
+    return {};
+}
+
 std::vector<AudioDeviceInfo> AudioSessionMuter::EnumerateRenderDevices() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     std::vector<AudioDeviceInfo> devices;
@@ -103,16 +151,17 @@ std::vector<AudioDeviceInfo> AudioSessionMuter::EnumerateRenderDevices() {
 
     UINT count = 0;
     pCollection->GetCount(&count);
+    devices.reserve(count);
 
     for (UINT i = 0; i < count; ++i) {
         ComPtr<IMMDevice> pDevice;
-        if (SUCCEEDED(pCollection->Item(i, &pDevice))) {
+        if (SUCCEEDED(pCollection->Item(i, &pDevice)) && pDevice) {
             LPWSTR pstrId = nullptr;
             pDevice->GetId(&pstrId);
 
             ComPtr<IPropertyStore> pProps;
             std::wstring friendlyName = L"Unknown Device";
-            if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps))) {
+            if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps)) && pProps) {
                 PROPVARIANT varName;
                 PropVariantInit(&varName);
                 if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
@@ -123,8 +172,8 @@ std::vector<AudioDeviceInfo> AudioSessionMuter::EnumerateRenderDevices() {
 
             AudioDeviceInfo info;
             info.id = pstrId ? pstrId : L"";
-            info.friendlyName = friendlyName;
-            devices.push_back(info);
+            info.friendlyName = std::move(friendlyName);
+            devices.push_back(std::move(info));
 
             if (pstrId) CoTaskMemFree(pstrId);
         }
@@ -132,65 +181,50 @@ std::vector<AudioDeviceInfo> AudioSessionMuter::EnumerateRenderDevices() {
     return devices;
 }
 
-void AudioSessionMuter::AttachDeviceInternal(ManagedDevice& dev) {
+void AudioSessionMuter::AttachDeviceInternal(ManagedDevice& dev, const std::wstring& knownDeviceId) {
     if (!m_pEnumerator || dev.friendlyName.empty()) return;
 
-    std::wstring lowerTarget = Utils::ToLower(dev.friendlyName);
-
-    // Enumerate active endpoints to get matching IMMDevice
-    ComPtr<IMMDeviceCollection> pCollection;
-    if (FAILED(m_pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pCollection)) || !pCollection) {
-        return;
-    }
-
-    UINT count = 0;
-    pCollection->GetCount(&count);
-
     ComPtr<IMMDevice> pMatchedDevice;
-    std::wstring matchedName;
 
-    // Pass 1: Exact match
-    for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> pDevice;
-        if (SUCCEEDED(pCollection->Item(i, &pDevice))) {
-            ComPtr<IPropertyStore> pProps;
-            if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps))) {
-                PROPVARIANT varName;
-                PropVariantInit(&varName);
-                if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
-                    std::wstring name = varName.pwszVal;
-                    if (Utils::ToLower(name) == lowerTarget) {
-                        pMatchedDevice = pDevice;
-                        matchedName = name;
-                        PropVariantClear(&varName);
-                        break;
-                    }
-                }
-                PropVariantClear(&varName);
-            }
-        }
+    // Fast path: directly open known device ID without re-enumerating endpoints
+    if (!knownDeviceId.empty()) {
+        m_pEnumerator->GetDevice(knownDeviceId.c_str(), &pMatchedDevice);
     }
 
-    // Pass 2: Substring match fallback
+    // Fallback: single-pass endpoint scan (exact match preferred, first substring match cached)
     if (!pMatchedDevice) {
-        for (UINT i = 0; i < count; ++i) {
-            ComPtr<IMMDevice> pDevice;
-            if (SUCCEEDED(pCollection->Item(i, &pDevice))) {
-                ComPtr<IPropertyStore> pProps;
-                if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps))) {
-                    PROPVARIANT varName;
-                    PropVariantInit(&varName);
-                    if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
-                        std::wstring name = varName.pwszVal;
-                        if (Utils::ToLower(name).find(lowerTarget) != std::wstring::npos) {
-                            pMatchedDevice = pDevice;
-                            matchedName = name;
-                            PropVariantClear(&varName);
-                            break;
+        std::wstring lowerTarget = Utils::ToLower(dev.friendlyName);
+        ComPtr<IMMDeviceCollection> pCollection;
+        if (SUCCEEDED(m_pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pCollection)) && pCollection) {
+            UINT count = 0;
+            pCollection->GetCount(&count);
+            ComPtr<IMMDevice> pSubstringFallback;
+
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> pDevice;
+                if (SUCCEEDED(pCollection->Item(i, &pDevice)) && pDevice) {
+                    ComPtr<IPropertyStore> pProps;
+                    if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps)) && pProps) {
+                        PROPVARIANT varName;
+                        PropVariantInit(&varName);
+                        if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
+                            std::wstring lowerName = Utils::ToLower(varName.pwszVal);
+                            if (lowerName == lowerTarget) {
+                                pMatchedDevice = pDevice;
+                                PropVariantClear(&varName);
+                                break;
+                            }
+                            if (!pSubstringFallback && lowerName.find(lowerTarget) != std::wstring::npos) {
+                                pSubstringFallback = pDevice;
+                            }
                         }
+                        PropVariantClear(&varName);
                     }
-                    PropVariantClear(&varName);
                 }
+            }
+
+            if (!pMatchedDevice) {
+                pMatchedDevice = std::move(pSubstringFallback);
             }
         }
     }
@@ -200,18 +234,19 @@ void AudioSessionMuter::AttachDeviceInternal(ManagedDevice& dev) {
         return;
     }
 
-    dev.pDevice = pMatchedDevice;
-    HRESULT hr = dev.pDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL, reinterpret_cast<void**>(dev.pSessionManager.ReleaseAndGetAddressOf()));
+    DetachDeviceInternal(dev);
+
+    dev.pDevice = std::move(pMatchedDevice);
+    HRESULT hr = dev.pDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL,
+        reinterpret_cast<void**>(dev.pSessionManager.ReleaseAndGetAddressOf()));
     if (FAILED(hr) || !dev.pSessionManager) {
         dev.pDevice.Reset();
         dev.isConnected = false;
         return;
     }
 
-    if (!dev.pNotificationHandler) {
-        dev.pNotificationHandler = new AudioSessionNotificationHandler(this, dev.friendlyName);
-        dev.pSessionManager->RegisterSessionNotification(dev.pNotificationHandler);
-    }
+    dev.pNotificationHandler = new AudioSessionNotificationHandler(this, dev.friendlyName);
+    dev.pSessionManager->RegisterSessionNotification(dev.pNotificationHandler);
 
     dev.isConnected = true;
     AddLog("Attached to device: " + Utils::WStringToUtf8(dev.friendlyName));
@@ -222,8 +257,11 @@ void AudioSessionMuter::AttachDeviceInternal(ManagedDevice& dev) {
 }
 
 void AudioSessionMuter::DetachDeviceInternal(ManagedDevice& dev) {
-    if (dev.pSessionManager && dev.pNotificationHandler) {
-        dev.pSessionManager->UnregisterSessionNotification(dev.pNotificationHandler);
+    if (dev.pNotificationHandler) {
+        dev.pNotificationHandler->DetachParent();
+        if (dev.pSessionManager) {
+            dev.pSessionManager->UnregisterSessionNotification(dev.pNotificationHandler);
+        }
         dev.pNotificationHandler->Release();
         dev.pNotificationHandler = nullptr;
     }
@@ -239,19 +277,22 @@ void AudioSessionMuter::SyncManagedDevicesWithSystem() {
     for (auto& [name, dev] : m_managedDevices) {
         if (dev.targetProcesses.empty()) continue;
 
-        bool foundInSystem = false;
+        std::wstring matchedId;
         std::wstring lowerTarget = Utils::ToLower(name);
         for (const auto& s : sysDevs) {
             std::wstring lowerSys = Utils::ToLower(s.friendlyName);
-            if (lowerSys == lowerTarget || lowerSys.find(lowerTarget) != std::wstring::npos) {
-                foundInSystem = true;
+            if (lowerSys == lowerTarget) {
+                matchedId = s.id;
                 break;
+            }
+            if (matchedId.empty() && lowerSys.find(lowerTarget) != std::wstring::npos) {
+                matchedId = s.id;
             }
         }
 
-        if (foundInSystem) {
+        if (!matchedId.empty()) {
             if (!dev.isConnected || !dev.pSessionManager) {
-                AttachDeviceInternal(dev);
+                AttachDeviceInternal(dev, matchedId);
             }
         } else {
             if (dev.isConnected) {
@@ -270,9 +311,7 @@ void AudioSessionMuter::SetDeviceTargets(const std::wstring& devName, const std:
         auto it = m_managedDevices.find(devName);
         if (it != m_managedDevices.end()) {
             if (m_isEnabled && it->second.isConnected) {
-                for (const auto& p : it->second.targetProcesses) {
-                    UnmuteProcessForDevice(devName, p);
-                }
+                UnmuteTargetsForDeviceInternal(devName, it->second, it->second.targetProcesses);
             }
             DetachDeviceInternal(it->second);
             m_managedDevices.erase(it);
@@ -285,10 +324,8 @@ void AudioSessionMuter::SetDeviceTargets(const std::wstring& devName, const std:
 
         if (!dev.isConnected || !dev.pSessionManager) {
             AttachDeviceInternal(dev);
-        } else {
-            if (m_isEnabled) {
-                ScanAndMuteDevice(devName);
-            }
+        } else if (m_isEnabled) {
+            ScanAndMuteDevice(devName);
         }
     }
 }
@@ -335,10 +372,10 @@ std::vector<std::wstring> AudioSessionMuter::GetDeviceTargets(const std::wstring
 void AudioSessionMuter::SetAllDeviceTargets(const std::map<std::wstring, std::vector<std::wstring>>& configMap) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-    // Remove devices not in configMap
     std::vector<std::wstring> toRemove;
     for (const auto& [name, dev] : m_managedDevices) {
-        if (configMap.find(name) == configMap.end() || configMap.at(name).empty()) {
+        auto cfgIt = configMap.find(name);
+        if (cfgIt == configMap.end() || cfgIt->second.empty()) {
             toRemove.push_back(name);
         }
     }
@@ -346,7 +383,6 @@ void AudioSessionMuter::SetAllDeviceTargets(const std::map<std::wstring, std::ve
         SetDeviceTargets(name, {});
     }
 
-    // Add or update
     for (const auto& [name, targets] : configMap) {
         if (!targets.empty()) {
             SetDeviceTargets(name, targets);
@@ -394,6 +430,7 @@ int AudioSessionMuter::GetConnectedManagedDeviceCount() const {
 std::vector<std::wstring> AudioSessionMuter::GetManagedDeviceNames() const {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     std::vector<std::wstring> names;
+    names.reserve(m_managedDevices.size());
     for (const auto& [name, dev] : m_managedDevices) {
         if (!dev.targetProcesses.empty()) {
             names.push_back(name);
@@ -412,30 +449,39 @@ std::vector<ActiveSessionInfo> AudioSessionMuter::GetActiveSessions(const std::w
     if (it != m_managedDevices.end() && it->second.pSessionManager) {
         pMgr = it->second.pSessionManager;
     } else {
-        // Fallback: If not managed yet or disconnected, find IMMDevice and activate temporarily to preview sessions
+        // Fallback: unmanaged/disconnected device preview
         std::wstring lowerTarget = Utils::ToLower(devName);
         ComPtr<IMMDeviceCollection> pCollection;
         if (SUCCEEDED(m_pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pCollection)) && pCollection) {
             UINT count = 0;
             pCollection->GetCount(&count);
+            ComPtr<IMMDevice> pFallback;
             for (UINT i = 0; i < count; ++i) {
                 ComPtr<IMMDevice> pDev;
-                if (SUCCEEDED(pCollection->Item(i, &pDev))) {
+                if (SUCCEEDED(pCollection->Item(i, &pDev)) && pDev) {
                     ComPtr<IPropertyStore> pProps;
-                    if (SUCCEEDED(pDev->OpenPropertyStore(STGM_READ, &pProps))) {
+                    if (SUCCEEDED(pDev->OpenPropertyStore(STGM_READ, &pProps)) && pProps) {
                         PROPVARIANT varName;
                         PropVariantInit(&varName);
                         if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
-                            std::wstring name = varName.pwszVal;
-                            if (Utils::ToLower(name) == lowerTarget || Utils::ToLower(name).find(lowerTarget) != std::wstring::npos) {
-                                pDev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL, reinterpret_cast<void**>(pMgr.ReleaseAndGetAddressOf()));
+                            std::wstring lowerName = Utils::ToLower(varName.pwszVal);
+                            if (lowerName == lowerTarget) {
+                                pDev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL,
+                                    reinterpret_cast<void**>(pMgr.ReleaseAndGetAddressOf()));
                                 PropVariantClear(&varName);
                                 break;
+                            }
+                            if (!pFallback && lowerName.find(lowerTarget) != std::wstring::npos) {
+                                pFallback = pDev;
                             }
                         }
                         PropVariantClear(&varName);
                     }
                 }
+            }
+            if (!pMgr && pFallback) {
+                pFallback->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, NULL,
+                    reinterpret_cast<void**>(pMgr.ReleaseAndGetAddressOf()));
             }
         }
     }
@@ -448,6 +494,8 @@ std::vector<ActiveSessionInfo> AudioSessionMuter::GetActiveSessions(const std::w
     if (SUCCEEDED(pMgr->GetSessionEnumerator(&pSessionEnum)) && pSessionEnum) {
         int sessionCount = 0;
         pSessionEnum->GetCount(&sessionCount);
+        results.reserve(static_cast<size_t>((std::max)(0, sessionCount)));
+
         for (int i = 0; i < sessionCount; ++i) {
             ComPtr<IAudioSessionControl> pSessionControl;
             if (SUCCEEDED(pSessionEnum->GetSession(i, &pSessionControl)) && pSessionControl) {
@@ -456,18 +504,8 @@ std::vector<ActiveSessionInfo> AudioSessionMuter::GetActiveSessions(const std::w
                     DWORD pid = 0;
                     pSessionControl2->GetProcessId(&pid);
 
-                    std::wstring procName = L"System/Unknown";
-                    if (pid != 0) {
-                        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                        if (hProcess) {
-                            WCHAR processPath[MAX_PATH];
-                            DWORD size = MAX_PATH;
-                            if (QueryFullProcessImageNameW(hProcess, 0, processPath, &size)) {
-                                procName = Utils::ExtractFileName(processPath);
-                            }
-                            CloseHandle(hProcess);
-                        }
-                    }
+                    std::wstring procName = GetProcessNameFromPid(pid);
+                    if (procName.empty()) procName = L"System/Unknown";
 
                     BOOL isMuted = FALSE;
                     ComPtr<ISimpleAudioVolume> pVolume;
@@ -477,17 +515,17 @@ std::vector<ActiveSessionInfo> AudioSessionMuter::GetActiveSessions(const std::w
 
                     ActiveSessionInfo info;
                     info.pid = pid;
-                    info.processName = procName;
+                    info.processName = std::move(procName);
                     info.isMuted = (isMuted != FALSE);
 
                     for (const auto& target : targets) {
-                        if (Utils::ProcessNamesMatch(procName, target)) {
+                        if (Utils::ProcessNamesMatch(info.processName, target)) {
                             info.isTarget = true;
                             break;
                         }
                     }
 
-                    results.push_back(info);
+                    results.push_back(std::move(info));
                 }
             }
         }
@@ -516,7 +554,6 @@ void AudioSessionMuter::ScanAndMuteDevice(const std::wstring& devName) {
     ComPtr<IAudioSessionEnumerator> pSessionEnum;
     HRESULT hr = it->second.pSessionManager->GetSessionEnumerator(&pSessionEnum);
     if (FAILED(hr) || !pSessionEnum) {
-        // Zombie COM session manager recovery (driver reload/crash)
         DetachDeviceInternal(it->second);
         AddLog("Device connection lost: " + Utils::WStringToUtf8(devName));
         return;
@@ -532,15 +569,13 @@ void AudioSessionMuter::ScanAndMuteDevice(const std::wstring& devName) {
     }
 }
 
-void AudioSessionMuter::UnmuteProcessForDevice(const std::wstring& devName, const std::wstring& procName) {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    auto it = m_managedDevices.find(devName);
-    if (it == m_managedDevices.end() || !it->second.pSessionManager) return;
+void AudioSessionMuter::UnmuteTargetsForDeviceInternal(const std::wstring& devName, ManagedDevice& dev, const std::vector<std::wstring>& targets) {
+    if (!dev.pSessionManager || targets.empty()) return;
 
     ComPtr<IAudioSessionEnumerator> pSessionEnum;
-    HRESULT hr = it->second.pSessionManager->GetSessionEnumerator(&pSessionEnum);
+    HRESULT hr = dev.pSessionManager->GetSessionEnumerator(&pSessionEnum);
     if (FAILED(hr) || !pSessionEnum) {
-        DetachDeviceInternal(it->second);
+        DetachDeviceInternal(dev);
         return;
     }
 
@@ -554,26 +589,25 @@ void AudioSessionMuter::UnmuteProcessForDevice(const std::wstring& devName, cons
                 DWORD pid = 0;
                 pSessionControl2->GetProcessId(&pid);
                 if (pid != 0) {
-                    std::wstring actualName;
-                    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                    if (hProcess) {
-                        WCHAR processPath[MAX_PATH];
-                        DWORD size = MAX_PATH;
-                        if (QueryFullProcessImageNameW(hProcess, 0, processPath, &size)) {
-                            actualName = Utils::ExtractFileName(processPath);
+                    std::wstring actualName = GetProcessNameFromPid(pid);
+                    if (actualName.empty()) continue;
+
+                    bool matched = false;
+                    for (const auto& target : targets) {
+                        if (Utils::ProcessNamesMatch(actualName, target)) {
+                            matched = true;
+                            break;
                         }
-                        CloseHandle(hProcess);
                     }
 
-                    if (Utils::ProcessNamesMatch(actualName, procName)) {
+                    if (matched) {
                         ComPtr<ISimpleAudioVolume> pVolume;
                         if (SUCCEEDED(pSessionControl->QueryInterface(IID_PPV_ARGS(&pVolume))) && pVolume) {
                             BOOL isMuted = FALSE;
                             pVolume->GetMute(&isMuted);
                             if (isMuted) {
                                 pVolume->SetMute(FALSE, NULL);
-                                std::string msg = "UNMUTED: " + Utils::WStringToUtf8(actualName) + " on " + Utils::WStringToUtf8(devName);
-                                AddLog(msg, true);
+                                AddLog("UNMUTED: " + Utils::WStringToUtf8(actualName) + " on " + Utils::WStringToUtf8(devName), true);
                             }
                         }
                     }
@@ -583,12 +617,19 @@ void AudioSessionMuter::UnmuteProcessForDevice(const std::wstring& devName, cons
     }
 }
 
+void AudioSessionMuter::UnmuteProcessForDevice(const std::wstring& devName, const std::wstring& procName) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto it = m_managedDevices.find(devName);
+    if (it == m_managedDevices.end() || !it->second.pSessionManager) return;
+
+    std::vector<std::wstring> singleTarget{ procName };
+    UnmuteTargetsForDeviceInternal(devName, it->second, singleTarget);
+}
+
 void AudioSessionMuter::UnmuteAllTargets() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    for (const auto& [devName, dev] : m_managedDevices) {
-        for (const auto& procName : dev.targetProcesses) {
-            UnmuteProcessForDevice(devName, procName);
-        }
+    for (auto& [devName, dev] : m_managedDevices) {
+        UnmuteTargetsForDeviceInternal(devName, dev, dev.targetProcesses);
     }
 }
 
@@ -619,10 +660,11 @@ void AudioSessionMuter::ProcessSessionForDevice(const std::wstring& devName, IAu
                     pVolume->GetMute(&isMuted);
                     if (!isMuted) {
                         pVolume->SetMute(TRUE, NULL);
-                        std::string msg = "MUTED: " + Utils::WStringToUtf8(actualProcName) + " on " + Utils::WStringToUtf8(devName) + " (PID: " + std::to_string(pid) + ")";
+                        std::string msg = "MUTED: " + Utils::WStringToUtf8(actualProcName) + " on " +
+                            Utils::WStringToUtf8(devName) + " (PID: " + std::to_string(pid) + ")";
                         AddLog(msg, true);
 
-                        matchedName = actualProcName;
+                        matchedName = std::move(actualProcName);
                         matchedPid = pid;
                         callbackToInvoke = m_onMutedCallback;
                     }
@@ -639,26 +681,16 @@ void AudioSessionMuter::ProcessSessionForDevice(const std::wstring& devName, IAu
 bool AudioSessionMuter::IsMatchingProcess(DWORD pid, const std::vector<std::wstring>& targets, std::wstring& outProcName) {
     if (pid == 0 || targets.empty()) return false;
 
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProcess) return false;
+    std::wstring fileName = GetProcessNameFromPid(pid);
+    if (fileName.empty()) return false;
 
-    WCHAR processPath[MAX_PATH];
-    DWORD size = MAX_PATH;
-    bool matched = false;
-
-    if (QueryFullProcessImageNameW(hProcess, 0, processPath, &size)) {
-        std::wstring fileName = Utils::ExtractFileName(processPath);
-        for (const auto& target : targets) {
-            if (Utils::ProcessNamesMatch(fileName, target)) {
-                outProcName = fileName;
-                matched = true;
-                break;
-            }
+    for (const auto& target : targets) {
+        if (Utils::ProcessNamesMatch(fileName, target)) {
+            outProcName = std::move(fileName);
+            return true;
         }
     }
-
-    CloseHandle(hProcess);
-    return matched;
+    return false;
 }
 
 void AudioSessionMuter::OnAudioEndpointsChanged() {
@@ -674,13 +706,11 @@ void AudioSessionMuter::OnAudioEndpointsChanged() {
 }
 
 std::string AudioSessionMuter::GetCurrentTimestamp() {
-    auto now = std::chrono::system_clock::now();
-    auto in_time_t = std::chrono::system_clock::to_time_t(now);
-    std::stringstream ss;
-    struct tm buf;
-    localtime_s(&buf, &in_time_t);
-    ss << std::put_time(&buf, "%H:%M:%S");
-    return ss.str();
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+    return std::string(buf);
 }
 
 void AudioSessionMuter::AddLog(const std::string& message, bool isAction) {
@@ -690,16 +720,31 @@ void AudioSessionMuter::AddLog(const std::string& message, bool isAction) {
     entry.message = message;
     entry.isAction = isAction;
 
-    m_logs.push_back(std::move(entry));
-    if (m_logs.size() > 200) {
-        m_logs.pop_front();
+    if (m_logs.size() < kMaxLogs) {
+        m_logs.push_back(std::move(entry));
+        m_logCount = m_logs.size();
+    } else {
+        m_logs[m_logHead] = std::move(entry);
+        m_logHead = (m_logHead + 1) % kMaxLogs;
+        m_logCount = kMaxLogs;
     }
     m_logRevision++;
 }
 
-std::vector<LogEntry> AudioSessionMuter::GetLogs() {
+void AudioSessionMuter::GetLogsInto(std::vector<LogEntry>& out) const {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    return std::vector<LogEntry>(m_logs.begin(), m_logs.end());
+    out.clear();
+    out.reserve(m_logCount);
+    const size_t total = m_logs.size();
+    for (size_t i = 0; i < m_logCount; ++i) {
+        out.push_back(m_logs[(m_logHead + i) % total]);
+    }
+}
+
+std::vector<LogEntry> AudioSessionMuter::GetLogs() const {
+    std::vector<LogEntry> out;
+    GetLogsInto(out);
+    return out;
 }
 
 uint64_t AudioSessionMuter::GetLogRevision() const {
@@ -710,33 +755,36 @@ uint64_t AudioSessionMuter::GetLogRevision() const {
 void AudioSessionMuter::ClearLogs() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     m_logs.clear();
+    m_logs.shrink_to_fit();
+    m_logHead = 0;
+    m_logCount = 0;
     m_logRevision++;
 }
 
 HRESULT STDMETHODCALLTYPE AudioSessionNotificationHandler::OnSessionCreated(IAudioSessionControl* NewSession) {
-    if (m_pParent) {
-        m_pParent->ProcessSessionForDevice(m_deviceName, NewSession);
+    if (auto* parent = m_pParent.load(std::memory_order_acquire)) {
+        parent->ProcessSessionForDevice(m_deviceName, NewSession);
     }
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE AudioEndpointNotificationHandler::OnDeviceStateChanged(LPCWSTR pwstrDeviceId, DWORD dwNewState) {
-    if (m_pParent) {
-        m_pParent->OnAudioEndpointsChanged();
+    if (auto* parent = m_pParent.load(std::memory_order_acquire)) {
+        parent->OnAudioEndpointsChanged();
     }
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE AudioEndpointNotificationHandler::OnDeviceAdded(LPCWSTR pwstrDeviceId) {
-    if (m_pParent) {
-        m_pParent->OnAudioEndpointsChanged();
+    if (auto* parent = m_pParent.load(std::memory_order_acquire)) {
+        parent->OnAudioEndpointsChanged();
     }
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE AudioEndpointNotificationHandler::OnDeviceRemoved(LPCWSTR pwstrDeviceId) {
-    if (m_pParent) {
-        m_pParent->OnAudioEndpointsChanged();
+    if (auto* parent = m_pParent.load(std::memory_order_acquire)) {
+        parent->OnAudioEndpointsChanged();
     }
     return S_OK;
 }

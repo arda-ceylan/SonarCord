@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 #include <map>
-#include <sstream>
-#include <algorithm>
 
 #include "Utils.h"
 
@@ -23,7 +21,7 @@ struct AppConfig {
     bool showNotifications = true;
     bool startMinimized = false;
     bool unmuteOnExit = true;
-    std::wstring lastSelectedDevice = L"";
+    std::wstring lastSelectedDevice;
 
     // Map: Device Friendly Name -> Vector of Process Names
     std::map<std::wstring, std::vector<std::wstring>> deviceTargets;
@@ -57,7 +55,7 @@ struct AppConfig {
 
     void Load() {
         std::wstring configPath = GetConfigPath();
-        
+
         isEnabled = GetPrivateProfileIntW(L"Settings", L"IsEnabled", 0, configPath.c_str()) != 0;
         startWithWindows = GetPrivateProfileIntW(L"Settings", L"StartWithWindows", 0, configPath.c_str()) != 0;
         showNotifications = GetPrivateProfileIntW(L"Settings", L"ShowNotifications", 1, configPath.c_str()) != 0;
@@ -70,33 +68,39 @@ struct AppConfig {
 
         deviceTargets.clear();
 
-        // Read [DeviceTargets] Section
-        WCHAR buffer[32768] = { 0 };
-        DWORD charsRead = GetPrivateProfileSectionW(L"DeviceTargets", buffer, 32768, configPath.c_str());
+        // Read [DeviceTargets] Section using a temporary heap buffer (avoids 64KB stack frame)
+        constexpr DWORD kBufChars = 32768;
+        std::vector<WCHAR> buffer(kBufChars, L'\0');
+        DWORD charsRead = GetPrivateProfileSectionW(L"DeviceTargets", buffer.data(), kBufChars, configPath.c_str());
         if (charsRead > 0) {
-            const WCHAR* p = buffer;
+            const WCHAR* p = buffer.data();
             while (*p) {
-                std::wstring line(p);
+                std::wstring_view line(p);
                 size_t eqPos = line.find(L'=');
-                if (eqPos != std::wstring::npos) {
-                    std::wstring devName = line.substr(0, eqPos);
-                    std::wstring procListStr = line.substr(eqPos + 1);
+                if (eqPos != std::wstring_view::npos) {
+                    std::wstring devName(line.substr(0, eqPos));
+                    std::wstring_view procListStr = line.substr(eqPos + 1);
 
                     std::vector<std::wstring> procs;
-                    std::wstringstream ss(procListStr);
-                    std::wstring item;
-                    while (std::getline(ss, item, L',')) {
-                        item = Utils::Trim(item);
-                        if (!item.empty()) {
-                            procs.push_back(item);
+                    size_t pos = 0;
+                    while (pos <= procListStr.size()) {
+                        size_t comma = procListStr.find(L',', pos);
+                        std::wstring_view part = (comma == std::wstring_view::npos)
+                            ? procListStr.substr(pos)
+                            : procListStr.substr(pos, comma - pos);
+                        std::wstring_view trimmed = Utils::TrimView(part);
+                        if (!trimmed.empty()) {
+                            procs.emplace_back(trimmed);
                         }
+                        if (comma == std::wstring_view::npos) break;
+                        pos = comma + 1;
                     }
 
                     if (!devName.empty() && !procs.empty()) {
-                        deviceTargets[devName] = procs;
+                        deviceTargets[std::move(devName)] = std::move(procs);
                     }
                 }
-                p += line.length() + 1;
+                p += line.size() + 1;
             }
         }
     }
@@ -129,12 +133,12 @@ struct AppConfig {
     }
 
     static bool IsAutoStartEnabled() {
-        HKEY hKey;
+        HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
             WCHAR buffer[MAX_PATH] = { 0 };
             DWORD size = sizeof(buffer);
             DWORD type = REG_SZ;
-            LONG result = RegQueryValueExW(hKey, L"SonarCord", NULL, &type, (LPBYTE)buffer, &size);
+            LONG result = RegQueryValueExW(hKey, L"SonarCord", NULL, &type, reinterpret_cast<LPBYTE>(buffer), &size);
             RegCloseKey(hKey);
             return (result == ERROR_SUCCESS);
         }
@@ -142,12 +146,14 @@ struct AppConfig {
     }
 
     static bool SetAutoStart(bool enable) {
-        HKEY hKey;
+        HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
             LONG result;
             if (enable) {
                 std::wstring exePath = L"\"" + GetExecutablePath() + L"\" --minimized";
-                result = RegSetValueExW(hKey, L"SonarCord", 0, REG_SZ, (const BYTE*)exePath.c_str(), (DWORD)((exePath.length() + 1) * sizeof(WCHAR)));
+                result = RegSetValueExW(hKey, L"SonarCord", 0, REG_SZ,
+                    reinterpret_cast<const BYTE*>(exePath.c_str()),
+                    static_cast<DWORD>((exePath.length() + 1) * sizeof(WCHAR)));
             } else {
                 result = RegDeleteValueW(hKey, L"SonarCord");
             }

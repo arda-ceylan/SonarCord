@@ -3,16 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <windows.h>
-#include <d3d11.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <dwmapi.h>
-#include <wrl/client.h>
+#include <mutex>
 #include <string>
-#include <memory>
+#include <vector>
 
-#include "imgui/imgui.h"
-#include "imgui/imgui_impl_win32.h"
-#include "imgui/imgui_impl_dx11.h"
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
 
 #include "AudioSessionMuter.h"
 #include "Config.h"
@@ -20,25 +20,21 @@
 #include "Utils.h"
 #include "resource.h"
 
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Gdi32.lib")
 #pragma comment(lib, "Dwmapi.lib")
 
-using Microsoft::WRL::ComPtr;
-
-#define WM_TRAYICON (WM_USER + 100)
-#define WM_APP_MUTE_NOTIFY (WM_APP + 1)
+#define WM_TRAYICON           (WM_USER + 100)
+#define WM_APP_MUTE_NOTIFY    (WM_APP + 1)
 #define WM_APP_DEVICE_CHANGED (WM_APP + 2)
 
-#define ID_TRAY_SHOW 1001
-#define ID_TRAY_AUTOSTART 1002
+#define ID_TRAY_SHOW           1001
+#define ID_TRAY_AUTOSTART      1002
 #define ID_TRAY_UNMUTE_ON_EXIT 1003
-#define ID_TRAY_EXIT 1004
+#define ID_TRAY_EXIT           1004
 
-#define IDT_DEVICE_REFRESH 2001
+#define IDT_DEVICE_REFRESH     2001
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -47,44 +43,86 @@ using Microsoft::WRL::ComPtr;
 #define DWMWA_CAPTION_COLOR 35
 #endif
 
-// Notification payload sent from background MTA thread to STA UI thread
 struct MuteNotificationPayload {
     std::wstring devName;
     std::wstring procName;
     DWORD pid = 0;
 };
 
-// Global DirectX 11 ComPtr objects
-static ComPtr<ID3D11Device>            g_pd3dDevice;
-static ComPtr<ID3D11DeviceContext>     g_pd3dDeviceContext;
-static ComPtr<IDXGISwapChain>          g_pSwapChain;
-static ComPtr<ID3D11RenderTargetView>  g_mainRenderTargetView;
+static HWND             g_hWnd = nullptr;
+static NOTIFYICONDATAW  g_nid = {};
+static bool             g_isWindowVisible = false;
+static UINT             g_wmShowDashboard = 0;
 
-static HWND                            g_hWnd = nullptr;
-static NOTIFYICONDATAW                 g_nid = { 0 };
-static bool                            g_isWindowVisible = true;
+static AppUI*           g_pGlobalAppUI = nullptr;
+static AppConfig*       g_pGlobalConfig = nullptr;
 
-// AppUI reference for thread messages
-static AppUI*                          g_pGlobalAppUI = nullptr;
-static AppConfig*                      g_pGlobalConfig = nullptr;
+// Leak-free thread-safe notification queue (avoids raw new/delete across PostMessage)
+static std::mutex                           g_notifyMutex;
+static std::vector<MuteNotificationPayload> g_notifyQueue;
 
-// Function prototypes
-bool CreateDeviceD3D(HWND hWnd);
-void CleanupDeviceD3D();
-void CreateRenderTarget();
-void CleanupRenderTarget();
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+void ApplyWindowDpiSizeAndCenter(HWND hWnd) {
+    UINT dpi = GetDpiForWindow(hWnd);
+    if (dpi == 0) dpi = 96;
+
+    int winW = MulDiv(AppUI::kBaseWindowWidth, static_cast<int>(dpi), 96);
+    int winH = MulDiv(AppUI::kBaseWindowHeight, static_cast<int>(dpi), 96);
+
+    RECT workArea{};
+    HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi)) {
+        workArea = mi.rcWork;
+    } else {
+        workArea = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    }
+
+    int posX = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
+    int posY = workArea.top  + ((workArea.bottom - workArea.top) - winH) / 2;
+    SetWindowPos(hWnd, nullptr, posX, posY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void ShowDashboard() {
+    if (!g_hWnd) return;
+
+    if (g_pGlobalAppUI) {
+        g_pGlobalAppUI->SyncUIFromConfig();
+        if (!g_pGlobalAppUI->HasVisualResources()) {
+            g_pGlobalAppUI->EnsureVisualResources(g_hWnd);
+        }
+    }
+
+    ShowWindow(g_hWnd, SW_SHOW);
+    UpdateWindow(g_hWnd);
+    SetForegroundWindow(g_hWnd);
+    g_isWindowVisible = true;
+}
+
+void HideToTray() {
+    if (!g_hWnd) return;
+
+    ShowWindow(g_hWnd, SW_HIDE);
+    g_isWindowVisible = false;
+
+    // Truly release GDI+, offscreen backbuffer DIB, child EDIT, and UI caches
+    if (g_pGlobalAppUI) {
+        g_pGlobalAppUI->ReleaseVisualResources();
+    }
+}
+
 void InitTrayIcon(HWND hWnd) {
-    memset(&g_nid, 0, sizeof(g_nid));
+    ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(NOTIFYICONDATAW);
     g_nid.hWnd = hWnd;
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_APP_ICON));
+    g_nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
     if (!g_nid.hIcon) {
-        g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+        g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
     wcscpy_s(g_nid.szTip, L"SonarCord - Audio Session Muter");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
@@ -96,7 +134,7 @@ void RemoveTrayIcon() {
 
 void ShowTrayNotification(const std::wstring& title, const std::wstring& message) {
     if (!g_pGlobalConfig || !g_pGlobalConfig->showNotifications) return;
-    
+
     NOTIFYICONDATAW nid = g_nid;
     nid.uFlags |= NIF_INFO;
     wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
@@ -106,36 +144,31 @@ void ShowTrayNotification(const std::wstring& title, const std::wstring& message
 }
 
 void ShowTrayMenu(HWND hWnd) {
-    POINT pt;
+    POINT pt{};
     GetCursorPos(&pt);
     HMENU hMenu = CreatePopupMenu();
-    
+    if (!hMenu) return;
+
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW, g_isWindowVisible ? L"Hide Dashboard" : L"Show Dashboard");
-    
+
     bool autoStart = AppConfig::IsAutoStartEnabled();
     AppendMenuW(hMenu, MF_STRING | (autoStart ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_AUTOSTART, L"Start with Windows");
 
     bool unmuteOnExit = g_pGlobalConfig ? g_pGlobalConfig->unmuteOnExit : true;
     AppendMenuW(hMenu, MF_STRING | (unmuteOnExit ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_UNMUTE_ON_EXIT, L"Unmute on Exit");
 
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Exit");
 
     SetForegroundWindow(hWnd);
-    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, NULL);
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, nullptr);
     DestroyMenu(hMenu);
 
     if (cmd == ID_TRAY_SHOW) {
         if (g_isWindowVisible) {
-            ShowWindow(hWnd, SW_HIDE);
-            g_isWindowVisible = false;
+            HideToTray();
         } else {
-            if (g_pGlobalAppUI) {
-                g_pGlobalAppUI->SyncUIFromConfig();
-            }
-            ShowWindow(hWnd, SW_SHOW);
-            SetForegroundWindow(hWnd);
-            g_isWindowVisible = true;
+            ShowDashboard();
         }
     } else if (cmd == ID_TRAY_AUTOSTART) {
         bool newStatus = !AppConfig::IsAutoStartEnabled();
@@ -160,19 +193,23 @@ void ShowTrayMenu(HWND hWnd) {
     }
 }
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nShowCmd) {
-    // Enable Per-Monitor V2 DPI Awareness for crisp UI on high-DPI displays
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR lpCmdLine, int /*nShowCmd*/) {
+#ifdef _DEBUG
+    _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF);
+#endif
+
+    // Enable Per-Monitor V2 DPI Awareness for crisp UI on all displays
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    g_wmShowDashboard = RegisterWindowMessageW(L"SonarCord_ShowDashboard_Msg");
+
     // 0. Single Instance Check via Named Mutex
-    HANDLE hSingleInstanceMutex = CreateMutexW(NULL, TRUE, L"Local\\SonarCord_SingleInstance_Mutex");
-    if (hSingleInstanceMutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existingWnd = FindWindowW(L"SonarCordClass", NULL);
+    Utils::ScopedHandle singleInstanceMutex(CreateMutexW(nullptr, TRUE, L"Local\\SonarCord_SingleInstance_Mutex"));
+    if (singleInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existingWnd = FindWindowW(L"SonarCordClass", nullptr);
         if (existingWnd) {
-            ShowWindow(existingWnd, SW_SHOW);
-            SetForegroundWindow(existingWnd);
+            PostMessageW(existingWnd, g_wmShowDashboard, 0, 0);
         }
-        CloseHandle(hSingleInstanceMutex);
         return 0;
     }
 
@@ -181,63 +218,68 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     config.Load();
     g_pGlobalConfig = &config;
 
-    // 2. Initialize Audio Session Muter
+    // 2. Initialize Audio Session Muter (WASAPI COM only — lightweight headless core)
     AudioSessionMuter muter;
     if (!muter.Initialize()) {
-        MessageBoxW(NULL, L"Failed to initialize Audio Session Muter!", L"SonarCord Error", MB_ICONERROR);
-        if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
+        MessageBoxW(nullptr, L"Failed to initialize Audio Session Muter!", L"SonarCord Error", MB_ICONERROR);
         return 1;
     }
 
-    // Notification Callback: Post to UI thread to guarantee COM/Tray thread-safety
     muter.SetNotificationCallback([](const std::wstring& devName, const std::wstring& procName, DWORD pid) {
-        if (g_hWnd) {
-            auto* payload = new MuteNotificationPayload{ devName, procName, pid };
-            if (PostMessageW(g_hWnd, WM_APP_MUTE_NOTIFY, reinterpret_cast<WPARAM>(payload), 0) == 0) {
-                delete payload;
+        if (!g_hWnd) return;
+        {
+            std::lock_guard<std::mutex> lock(g_notifyMutex);
+            if (g_notifyQueue.size() < 32) {
+                g_notifyQueue.push_back({ devName, procName, pid });
             }
         }
+        PostMessageW(g_hWnd, WM_APP_MUTE_NOTIFY, 0, 0);
     });
 
-    // Device Hotplug Callback: Post to UI thread
     muter.SetDeviceChangedCallback([]() {
         if (g_hWnd) {
             PostMessageW(g_hWnd, WM_APP_DEVICE_CHANGED, 0, 0);
         }
     });
 
-    // 3. Create Win32 Window
-    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L, hInstance, NULL, NULL, NULL, NULL, L"SonarCordClass", NULL };
+    // 3. Register and Create Win32 Window (no D3D11, no GDI+ loaded yet!)
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = 0;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
-    wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
-    if (!wc.hIcon) wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = L"SonarCordClass";
+
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        MessageBoxW(NULL, L"Failed to register window class!", L"SonarCord Error", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Failed to register window class!", L"SonarCord Error", MB_ICONERROR);
         muter.Shutdown(config.unmuteOnExit);
-        if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
         return 1;
     }
 
-    int winWidth = 480;
-    int winHeight = 650;
-    int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    int posX = (screenW - winWidth) / 2;
-    int posY = (screenH - winHeight) / 2;
-
-    g_hWnd = CreateWindowW(wc.lpszClassName, L"SonarCord", 
-                           WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 
-                           posX, posY, winWidth, winHeight, 
-                           NULL, NULL, wc.hInstance, NULL);
+    g_hWnd = CreateWindowW(
+        wc.lpszClassName, L"SonarCord",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, AppUI::kBaseWindowWidth, AppUI::kBaseWindowHeight,
+        nullptr, nullptr, wc.hInstance, nullptr
+    );
 
     if (!g_hWnd) {
-        MessageBoxW(NULL, L"Failed to create window!", L"SonarCord Error", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Failed to create window!", L"SonarCord Error", MB_ICONERROR);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
         muter.Shutdown(config.unmuteOnExit);
-        if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
         return 1;
     }
+
+    // Apply DPI-aware window dimensions & center on monitor
+    ApplyWindowDpiSizeAndCenter(g_hWnd);
 
     // Dark Titlebar (DWM Dark Mode)
     BOOL darkMode = TRUE;
@@ -245,54 +287,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     COLORREF captionColor = RGB(20, 22, 28);
     DwmSetWindowAttribute(g_hWnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
 
-    if (!CreateDeviceD3D(g_hWnd)) {
-        CleanupDeviceD3D();
-        DestroyWindow(g_hWnd);
-        UnregisterClassW(wc.lpszClassName, wc.hInstance);
-        muter.Shutdown(config.unmuteOnExit);
-        if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
-        return 1;
-    }
-
-    // 4. Initialize ImGui
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO(); (void)io;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.IniFilename = nullptr; // Disable dummy imgui.ini file generation
-
-    // Load Segoe UI Font with upward baseline adjustment to center text vertically
-    ImFontConfig fontConfig;
-    fontConfig.OversampleH = 3;
-    fontConfig.OversampleV = 3;
-    fontConfig.PixelSnapH = false;
-    fontConfig.GlyphOffset.y = -1.0f; // Optical vertical centering for Segoe UI
-    
-    char fontPath[MAX_PATH];
-    if (!ExpandEnvironmentStringsA("%WINDIR%\\Fonts\\segoeui.ttf", fontPath, MAX_PATH)) {
-        strcpy_s(fontPath, "C:\\Windows\\Fonts\\segoeui.ttf");
-    }
-    
-    FILE* f = nullptr;
-    if (fopen_s(&f, fontPath, "r") == 0 && f != nullptr) {
-        fclose(f);
-        io.Fonts->AddFontFromFileTTF(fontPath, 17.5f, &fontConfig, io.Fonts->GetGlyphRangesDefault());
-    } else {
-        io.Fonts->AddFontDefault();
-    }
-
-    ImGui_ImplWin32_Init(g_hWnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice.Get(), g_pd3dDeviceContext.Get());
-
-    // 5. Initialize UI Controller
+    // 4. Initialize Non-Visual UI Controller (zero GDI+ usage yet)
     AppUI appUI(&muter, &config);
     appUI.Initialize();
     g_pGlobalAppUI = &appUI;
 
-    // Initialize System Tray Icon
+    // 5. Initialize System Tray Icon
     InitTrayIcon(g_hWnd);
 
-    // Check Start Minimized
+    // 6. Check Start Minimized (when true, gdiplus.dll is not even loaded!)
     std::wstring cmdLine(lpCmdLine ? lpCmdLine : L"");
     bool startMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos) || config.startMinimized;
 
@@ -300,210 +303,187 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         ShowWindow(g_hWnd, SW_HIDE);
         g_isWindowVisible = false;
     } else {
-        ShowWindow(g_hWnd, SW_SHOWDEFAULT);
-        UpdateWindow(g_hWnd);
-        g_isWindowVisible = true;
+        ShowDashboard();
     }
 
-    // 6. Intelligent Power-Saving Message Loop
-    bool done = false;
-    while (!done) {
-        MSG msg;
-        if (g_isWindowVisible) {
-            while (PeekMessage(&msg, NULL, 0U, 0U, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessage(&msg);
-                if (msg.message == WM_QUIT) done = true;
-            }
-            if (done) break;
-
-            // If window was hidden during message processing
-            if (!g_isWindowVisible) {
-                continue;
-            }
-
-            if (appUI.ShouldMinimizeToTray()) {
-                appUI.ResetMinimizeRequest();
-                ShowWindow(g_hWnd, SW_HIDE);
-                g_isWindowVisible = false;
-                continue;
-            }
-
-            // Render ImGui Frame
-            ImGui_ImplDX11_NewFrame();
-            ImGui_ImplWin32_NewFrame();
-            ImGui::NewFrame();
-
-            appUI.Render();
-
-            ImGui::Render();
-            const float clear_color_with_alpha[4] = { 0.08f, 0.09f, 0.11f, 1.0f };
-            ID3D11RenderTargetView* rtv = g_mainRenderTargetView.Get();
-            g_pd3dDeviceContext->OMSetRenderTargets(1, &rtv, NULL);
-            g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView.Get(), clear_color_with_alpha);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-
-            g_pSwapChain->Present(1, 0); // V-Sync
-        } else {
-            // Suspended / Waiting in Tray (0.00% CPU usage & minimal RAM)
-            BOOL bRet = GetMessage(&msg, NULL, 0, 0);
-            if (bRet == 0) {
-                done = true; // WM_QUIT
-            } else if (bRet == -1) {
-                done = true; // Error occurred
-            } else {
-                TranslateMessage(&msg);
-                DispatchMessage(&msg);
-            }
-        }
+    // 7. Pure Event-Driven Message Loop (0.0% CPU at idle, both hidden and visible)
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    // Cleanup
+    // 8. Clean Shutdown (strict destruction order, zero leaks)
+    appUI.ReleaseVisualResources();
     g_pGlobalAppUI = nullptr;
     g_pGlobalConfig = nullptr;
 
     RemoveTrayIcon();
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-
-    CleanupDeviceD3D();
     DestroyWindow(g_hWnd);
+    g_hWnd = nullptr;
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
     muter.Shutdown(config.unmuteOnExit);
 
-    if (hSingleInstanceMutex) {
-        CloseHandle(hSingleInstanceMutex);
+    {
+        std::lock_guard<std::mutex> lock(g_notifyMutex);
+        g_notifyQueue.clear();
+        g_notifyQueue.shrink_to_fit();
     }
+
     return 0;
 }
 
-bool CreateDeviceD3D(HWND hWnd) {
-    DXGI_SWAP_CHAIN_DESC sd;
-    ZeroMemory(&sd, sizeof(sd));
-    sd.BufferCount = 2;
-    sd.BufferDesc.Width = 0;
-    sd.BufferDesc.Height = 0;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = hWnd;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-    UINT createDeviceFlags = 0;
-    D3D_FEATURE_LEVEL featureLevel;
-    const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
-    HRESULT res = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, createDeviceFlags, 
-                                                featureLevelArray, 2, D3D11_SDK_VERSION, &sd, 
-                                                &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
-    if (res == DXGI_ERROR_UNSUPPORTED) {
-        res = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_WARP, NULL, createDeviceFlags, 
-                                            featureLevelArray, 2, D3D11_SDK_VERSION, &sd, 
-                                            &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
-    }
-    if (res != S_OK) return false;
-
-    CreateRenderTarget();
-    return true;
-}
-
-void CleanupDeviceD3D() {
-    CleanupRenderTarget();
-    g_pSwapChain.Reset();
-    g_pd3dDeviceContext.Reset();
-    g_pd3dDevice.Reset();
-}
-
-void CreateRenderTarget() {
-    ComPtr<ID3D11Texture2D> pBackBuffer;
-    if (g_pSwapChain) {
-        HRESULT hr = g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-        if (SUCCEEDED(hr) && pBackBuffer) {
-            g_pd3dDevice->CreateRenderTargetView(pBackBuffer.Get(), NULL, g_mainRenderTargetView.ReleaseAndGetAddressOf());
-        }
-    }
-}
-
-void CleanupRenderTarget() {
-    g_mainRenderTargetView.Reset();
-}
-
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
-        return true;
+    if (g_wmShowDashboard != 0 && msg == g_wmShowDashboard) {
+        ShowDashboard();
+        return 0;
+    }
 
     switch (msg) {
-    case WM_APP_MUTE_NOTIFY: {
-        auto* payload = reinterpret_cast<MuteNotificationPayload*>(wParam);
-        if (payload) {
-            std::wstring msgText = payload->procName + L" muted on " + payload->devName;
-            ShowTrayNotification(L"SonarCord", msgText);
-            delete payload;
+    case WM_ERASEBKGND:
+        return 1; // Fully double-buffered in WM_PAINT (prevents white flash)
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hWnd, &ps);
+        if (g_pGlobalAppUI && g_pGlobalAppUI->HasVisualResources()) {
+            g_pGlobalAppUI->Paint(hdc);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_CTLCOLOREDIT:
+        if (g_pGlobalAppUI) {
+            if (HBRUSH hBr = g_pGlobalAppUI->OnCtlColorEdit(reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam))) {
+                return reinterpret_cast<LRESULT>(hBr);
+            }
+        }
+        break;
+
+    case WM_SETCURSOR:
+        if (g_pGlobalAppUI && g_pGlobalAppUI->OnSetCursor(hWnd, LOWORD(lParam))) {
+            return TRUE;
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        }
+        return 0;
+
+    case WM_MOUSELEAVE:
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->OnMouseLeave();
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN:
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->OnLButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->OnLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        }
+        return 0;
+
+    case WM_MOUSEWHEEL: {
+        if (g_pGlobalAppUI) {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hWnd, &pt);
+            g_pGlobalAppUI->OnMouseWheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wParam), false);
         }
         return 0;
     }
 
-    case WM_APP_DEVICE_CHANGED: {
-        // Debounce rapid-fire hotplug events (coalesce multiple events into 1 refresh after 250ms)
-        SetTimer(hWnd, IDT_DEVICE_REFRESH, 250, NULL);
+    case WM_KEYDOWN:
+        if (g_pGlobalAppUI && g_pGlobalAppUI->OnKeyDown(wParam)) {
+            return 0;
+        }
+        break;
+
+    case WM_DPICHANGED: {
+        UINT newDpi = HIWORD(wParam);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (suggested) {
+            SetWindowPos(
+                hWnd, nullptr,
+                suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE
+            );
+        }
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->OnDpiChanged(newDpi);
+        }
         return 0;
     }
 
-    case WM_TIMER: {
+    case WM_APP_MUTE_NOTIFY: {
+        std::vector<MuteNotificationPayload> pending;
+        {
+            std::lock_guard<std::mutex> lock(g_notifyMutex);
+            pending.swap(g_notifyQueue);
+        }
+        for (const auto& payload : pending) {
+            std::wstring msgText = payload.procName + L" muted on " + payload.devName;
+            ShowTrayNotification(L"SonarCord", msgText);
+        }
+        if (g_pGlobalAppUI) {
+            g_pGlobalAppUI->NotifyActivityUpdated();
+        }
+        return 0;
+    }
+
+    case WM_APP_DEVICE_CHANGED:
+        // Debounce rapid-fire hotplug events (coalesce multiple events into 1 refresh after 250ms)
+        SetTimer(hWnd, IDT_DEVICE_REFRESH, 250, nullptr);
+        return 0;
+
+    case WM_TIMER:
         if (wParam == IDT_DEVICE_REFRESH) {
             KillTimer(hWnd, IDT_DEVICE_REFRESH);
             if (g_pGlobalAppUI) {
                 g_pGlobalAppUI->RefreshDevices();
             }
+            return 0;
+        }
+        if (g_pGlobalAppUI && g_pGlobalAppUI->OnTimer(wParam)) {
+            return 0;
         }
         return 0;
-    }
 
     case WM_SIZE:
-        if (g_pd3dDevice && wParam != SIZE_MINIMIZED) {
-            CleanupRenderTarget();
-            g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0);
-            CreateRenderTarget();
-        }
         if (wParam == SIZE_MINIMIZED) {
-            ShowWindow(hWnd, SW_HIDE);
-            g_isWindowVisible = false;
+            HideToTray();
+        } else if (g_pGlobalAppUI && g_pGlobalAppUI->HasVisualResources()) {
+            g_pGlobalAppUI->OnSizeChanged();
         }
         return 0;
 
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_MINIMIZE) {
-            ShowWindow(hWnd, SW_HIDE);
-            g_isWindowVisible = false;
+            HideToTray();
             return 0;
         }
         break;
 
     case WM_CLOSE:
-        ShowWindow(hWnd, SW_HIDE);
-        g_isWindowVisible = false;
+        HideToTray();
         return 0;
 
     case WM_TRAYICON:
         if (lParam == WM_LBUTTONUP) {
             if (g_isWindowVisible) {
-                ShowWindow(hWnd, SW_HIDE);
-                g_isWindowVisible = false;
+                HideToTray();
             } else {
-                if (g_pGlobalAppUI) {
-                    g_pGlobalAppUI->SyncUIFromConfig();
-                }
-                ShowWindow(hWnd, SW_SHOW);
-                SetForegroundWindow(hWnd);
-                g_isWindowVisible = true;
+                ShowDashboard();
             }
         } else if (lParam == WM_RBUTTONUP) {
             ShowTrayMenu(hWnd);
@@ -514,5 +494,6 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         PostQuitMessage(0);
         return 0;
     }
+
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
